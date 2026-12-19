@@ -1,0 +1,20 @@
+{
+  "version": "1.5.2.dev0",
+  "integration_state_schema": 1,
+  "installed_integrations": [
+    "opencode",
+    "hermes"
+  ],
+  "integration_settings": {
+    "opencode": {
+      "script": "sh",
+      "invoke_separator": "."
+    },
+    "hermes": {
+      "script": "sh",
+      "invoke_separator": "-"
+    }
+  },
+  "integration": "opencode",
+  "default_integration": "opencode"
+}

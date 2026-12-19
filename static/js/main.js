@@ -40,7 +40,7 @@ function injectStyles() {
         position: relative;
         width: 100%;
         max-width: 1180px;
-        height: clamp(340px, 52vh, 540px);
+        height: clamp(420px, 64vh, 660px);
     }
     .pf-stage canvas {
         position: absolute;
@@ -914,8 +914,8 @@ async function initStack(items) {
         const dir = new THREE.Vector3(wp.x, 0, wp.z);
         if (dir.lengthSq() < 1e-6) dir.set(0, 0, 1);
         dir.normalize();
-        const camTo = wp.clone().addScaledVector(dir, 2.5);
-        camTo.y = wp.y + 0.18;
+        const camTo = wp.clone().addScaledVector(dir, 3.1);
+        camTo.y = wp.y + 0.05;
         tweenCamera(api, camTo, wp, 0.95, () => {
             openModal({
                 kicker: `${rec.item.category} · стек технологий`,
@@ -1013,7 +1013,7 @@ function wrapText(ctx, text, maxW, maxLines) {
 function makeCardTexture(project, index, githubPath) {
     const W = 512;
     const H = 345;
-    const DPR = 2;
+    const DPR = 3;
     const cv = document.createElement('canvas');
     cv.width = W * DPR;
     cv.height = H * DPR;
@@ -1054,11 +1054,11 @@ function makeCardTexture(project, index, githubPath) {
     // название
     ctx.textAlign = 'left';
     ctx.fillStyle = '#e8eefc';
-    ctx.font = '700 30px "Segoe UI", Arial, sans-serif';
+    ctx.font = '700 36px "Segoe UI", Arial, sans-serif';
     let y = 112;
     for (const line of wrapText(ctx, project.name, W - 64, 2)) {
         ctx.fillText(line, 32, y);
-        y += 38;
+        y += 44;
     }
 
     // теги
@@ -1067,12 +1067,12 @@ function makeCardTexture(project, index, githubPath) {
         .map((s) => s.trim())
         .filter(Boolean)
         .join(' · ');
-    ctx.font = '400 17px ui-monospace, Consolas, monospace';
+    ctx.font = '600 22px ui-monospace, Consolas, monospace';
     ctx.fillStyle = '#93a1bd';
     y += 4;
     for (const line of wrapText(ctx, tags, W - 64, 2)) {
         ctx.fillText(line, 32, y);
-        y += 24;
+        y += 30;
     }
 
     // нижняя плашка
@@ -1086,12 +1086,15 @@ function makeCardTexture(project, index, githubPath) {
     ctx.strokeStyle = accent;
     ctx.stroke();
     ctx.fillStyle = accent;
-    ctx.font = '600 19px "Segoe UI", Arial, sans-serif';
+    ctx.font = '700 22px "Segoe UI", Arial, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(project.github_url ? 'Открыть на GitHub' : 'Скоро на GitHub', W / 2, py + 30);
 
     const tex = new THREE.CanvasTexture(cv);
     if ('colorSpace' in tex) tex.colorSpace = THREE.SRGBColorSpace;
+    tex.generateMipmaps = false;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
     tex.anisotropy = 16;
     return tex;
 }
@@ -1110,7 +1113,7 @@ async function initProjects(projects) {
     try {
         api = createStageScene(canvas, {
             fov: 45,
-            camPos: new THREE.Vector3(0, 1.55, 8.4),
+            camPos: new THREE.Vector3(0, 1.4, 7.4),
             camTarget: new THREE.Vector3(0, 0.1, 0),
         });
     } catch (err) {

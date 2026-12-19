@@ -60,12 +60,18 @@
                         <span class="corner corner--tr" aria-hidden="true"></span>
                         <span class="corner corner--bl" aria-hidden="true"></span>
                         <span class="corner corner--br" aria-hidden="true"></span>
-                        <div class="photo-placeholder" role="img" aria-label="Место для фотографии разработчика">
+                        <!-- <div class="photo-placeholder" role="img" aria-label="Место для фотографии разработчика">
                             <svg viewBox="0 0 24 24" width="72" height="72" aria-hidden="true">
                                 <path fill="currentColor" d="M12 12c2.76 0 5-2.24 5-5s-2.24-5-5-5-5 2.24-5 5 2.24 5 5 5zm0 2c-3.34 0-10 1.67-10 5v2h20v-2c0-3.33-6.66-5-10-5z"/>
                             </svg>
                             <span class="photo-hint">фото</span>
-                        </div>
+                        </div> -->
+                        <img
+                            src="{{ url_for('static', filename='img/avatar.jpg') }}"
+                            alt="Fort66 — Python Backend & Desktop Developer"
+                            style="width: 100%; height: 100%; object-fit: cover; border-radius: inherit; display: block;"
+                        >
+
                     </div>
                     <h1 class="dev-name">Fort66</h1>
                     <p class="dev-role">Python Backend &amp; Desktop Developer</p>
@@ -86,17 +92,17 @@
         <!-- ===== Заготовки следующих секций (3D-карусели — следующий этап) ===== -->
         <section id="stack" class="section">
             <h2 class="section-title"><span class="section-index">01</span>Стек технологий</h2>
-            <p class="section-soon">3D-карусель технологий появится на следующем этапе</p>
+            <!-- <p class="section-soon">3D-карусель технологий появится на следующем этапе</p> -->
         </section>
 
         <section id="projects" class="section">
             <h2 class="section-title"><span class="section-index">02</span>Проекты</h2>
-            <p class="section-soon">3D-карусель проектов появится на следующем этапе</p>
+            <!-- <p class="section-soon">3D-карусель проектов появится на следующем этапе</p> -->
         </section>
 
         <section id="contacts" class="section">
             <h2 class="section-title"><span class="section-index">03</span>Контакты</h2>
-            <p class="section-soon">Футер с контактами появится на следующем этапе</p>
+            <!-- <p class="section-soon">Футер с контактами появится на следующем этапе</p> -->
         </section>
     </main>
 

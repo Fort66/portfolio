@@ -89,3 +89,4 @@ if __name__ == '__main__':
         print("Актуальные данные из SQLite выгружены в static/data/portfolio.json")
     else:
         app.run(debug=True, port=5000)
+

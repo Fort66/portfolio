@@ -1412,19 +1412,20 @@ async function initContacts(contacts) {
 function startLoop() {
     let last = performance.now();
     let smoothDt = 1 / 60;
+    let smoothT = 0;
     let tick = 0;
     const frame = (now) => {
         requestAnimationFrame(frame);
         const rawDt = Math.max(0.001, Math.min(0.05, (now - last) / 1000));
         last = now;
         if (document.hidden) return;
-        smoothDt += (rawDt - smoothDt) * 0.15;
+        smoothDt += (rawDt - smoothDt) * 0.12;
+        smoothT += smoothDt;
         tick++;
-        const t = now / 1000;
         for (const scene of scenes) {
             if (!scene.visible) continue;
             scene._tick = tick;
-            if (scene.update) scene.update(smoothDt, t);
+            if (scene.update) scene.update(smoothDt, smoothT);
             scene.renderer.render(scene.scene, scene.camera);
         }
     };

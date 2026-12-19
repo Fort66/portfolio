@@ -497,7 +497,7 @@ function createStageScene(canvas, { fov, camPos, camTarget }) {
         alpha: true,
         powerPreference: 'high-performance',
     });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     renderer.setClearColor(0x000000, 0);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
@@ -602,11 +602,19 @@ function bindPointer(api, { onClick, onLeave }) {
 }
 
 /** Пересечение указателя с pickables; возвращает первый объект или null. */
-function pick(api) {
-    if (!api.pointerInside) return null;
+function pick(api, force = false) {
+    if (!api.pointerInside) {
+        api._lastHit = null;
+        return null;
+    }
+    if (!force && api._lastPickTick !== undefined && (api._tick - api._lastPickTick) < 3) {
+        return api._lastHit;
+    }
+    api._lastPickTick = api._tick || 0;
     api.raycaster.setFromCamera(api.pointer, api.camera);
     const hits = api.raycaster.intersectObjects(api.pickables, false);
-    return hits.length ? hits[0].object : null;
+    api._lastHit = hits.length ? hits[0].object : null;
+    return api._lastHit;
 }
 
 /** Плавный перелёт камеры к цели. */
@@ -1403,15 +1411,20 @@ async function initContacts(contacts) {
 
 function startLoop() {
     let last = performance.now();
+    let smoothDt = 1 / 60;
+    let tick = 0;
     const frame = (now) => {
         requestAnimationFrame(frame);
-        const dt = Math.min(0.05, (now - last) / 1000);
+        const rawDt = Math.max(0.001, Math.min(0.05, (now - last) / 1000));
         last = now;
         if (document.hidden) return;
+        smoothDt += (rawDt - smoothDt) * 0.15;
+        tick++;
         const t = now / 1000;
         for (const scene of scenes) {
             if (!scene.visible) continue;
-            if (scene.update) scene.update(dt, t);
+            scene._tick = tick;
+            if (scene.update) scene.update(smoothDt, t);
             scene.renderer.render(scene.scene, scene.camera);
         }
     };

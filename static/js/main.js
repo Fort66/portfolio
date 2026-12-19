@@ -22,7 +22,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
    ------------------------------------------------------------ */
 
 const $ = (sel) => document.querySelector(sel);
-const ICON_URL = (name) => `/static/icons/${name}`;
+const ICON_URL = (name) => `./static/icons/${name}`;
 const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const damp = (current, target, lambda, dt) => current + (target - current) * (1 - Math.exp(-lambda * dt));
 
@@ -1441,7 +1441,10 @@ async function bootstrap() {
 
     let data;
     try {
-        const res = await fetch('/api/portfolio');
+        let res = await fetch('/api/portfolio').catch(() => null);
+        if (!res || !res.ok) {
+            res = await fetch('./static/data/portfolio.json');
+        }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         data = await res.json();
     } catch (err) {

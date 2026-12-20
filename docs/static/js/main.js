@@ -2,24 +2,108 @@ import * as THREE from 'three';
 import { SVGLoader } from 'three/addons/loaders/SVGLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
+/* ============================================================================
+   main.js — клиентская логика 3D-портфолио (Flask + Three.js)
+
+   Что это:
+       Единственный JS-модуль приложения. Он загружает данные портфолио, создаёт
+       четыре WebGL-сцены (3D-логотип в hero, карусель «Стек», карусель «Проекты»,
+       3D-иконки «Контакты»), обрабатывает hover/клики, показывает модалку и тост
+       и крутит общий цикл requestAnimationFrame.
+
+   Откуда данные:
+       GET /api/portfolio (Flask + SQLite). Если API недоступен (статическая сборка
+       docs/ для GitHub Pages), загружается ./static/data/portfolio.json.
+       Формат: {
+         stack:    [{ id, name, category, description, icon_name, color }],
+         projects: [{ id, name, description, stack_tags, github_url, is_placeholder }],
+         contacts: [{ id, type, label, url, copy_only, icon_name }]
+       }.
+
+   Как используется:
+       Подключается как ES-модуль из templates/index.html (import map указывает
+       на ./static/vendor/three/...). При DOMContentLoaded (или сразу, если DOM
+       уже готов) вызывается bootstrap().
+       Копия для статики docs/static/js/main.js синхронизируется с этого файла
+       сборщиком export_static.py.
+
+   Что даёт в итоге:
+       1. Один общий rAF-цикл (startLoop) с единым dt и абсолютным временем t
+          для всех сцен.
+       2. Рендер только видимых сцен (IntersectionObserver) — экономия CPU/GPU.
+       3. Hero-канвас непрозрачный (alpha: false), канвасы секций прозрачные,
+          чтобы сквозь них был виден фон страницы; тяжёлые blur/backdrop-filter
+          слои убраны из CSS и заменены лёгкими градиентными оверлеями.
+       4. Hover-рейкаст в «Стеке» и «Контактах» идёт по невидимым боксам-прокси
+          (PICK_MATERIAL), а не по треугольникам ExtrudeGeometry, и не чаще чем
+          раз в 3 отрисованных кадра; курсор меняется только при смене состояния.
+       5. powerPreference выбирается проверкой (getPowerPreference), чтобы WebGL
+          работал и в Electron/Simple Browser VS Code, где 'high-performance'
+          может не создавать контекст.
+
+   Важно про пути:
+       Все ассеты адресуются относительно (./static/...), чтобы одинаково
+       работать и на Flask (http://127.0.0.1:5000/), и из docs/ на GitHub Pages.
+   ============================================================================ */
+
 /* ------------------------------------------------------------
    Утилиты
    ------------------------------------------------------------ */
 
+/** Короткий аналог document.querySelector — используется по всему модулю. */
 const $ = (sel) => document.querySelector(sel);
+
+/**
+ * Строит относительный URL локальной SVG-иконки из static/icons/.
+ * Имя файла приходит из БД/JSON в поле icon_name (или передаётся явно:
+ * python-logo.svg, github.svg и т.п.). Относительный путь нужен, чтобы сайт
+ * работал и на Flask, и из docs/ на GitHub Pages.
+ */
 const ICON_URL = (name) => `./static/icons/${name}`;
+
+/** Классическое плавное ускорение/замедление (0..1) для перелётов камеры. */
 const easeInOutCubic = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
+/**
+ * Экспоненциальное сглаживание, независимое от частоты кадров:
+ *   current += (target - current) * (1 - e^(-lambda * dt))
+ * Чем больше lambda, тем быстрее догоняем цель. Используется для скорости
+ * карусели, масштаба hover-значков и яркости emissive вместо лерпа с фиксированным
+ * шагом — поведение одинаково при 60, 75 и 144 Гц.
+ */
 const damp = (current, target, lambda, dt) => current + (target - current) * (1 - Math.exp(-lambda * dt));
 
-/** Все зарегистрированные сцены (рендерятся только видимые). */
+/**
+ * Реестр всех созданных сцен (объекты api из createStageScene).
+ * startLoop() обходит его каждый кадр и рендерит только api.visible === true;
+ * bootstrap() вешает на window.resize общий вызов scene.resize().
+ */
 const scenes = [];
 
-/** Невидимый материал для простых прокси-мешей, по которым считается hover. */
+/**
+ * Невидимый материал для простых боксов-прокси, по которым считается hover
+ * в «Стеке» и «Контактах». visible: false означает, что прокси не рисуется,
+ * но Three.js всё равно участвует его в raycast (Raycaster проверяет геометрию,
+ * а не material.visible). side: DoubleSide — чтобы луч попадал в бокс с любой
+ * стороны. Что даёт: hover-рейкаст по 12 треугольникам бокса вместо тысяч
+ * треугольников выдавленных SVG (ExtrudeGeometry) — заметно дешевле для CPU.
+ */
 const PICK_MATERIAL = new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
 
 /**
- * В Electron/Simple Browser VS Code контекст с powerPreference: 'high-performance'
- * может не создаваться. Один раз проверяем, поддерживается ли он, иначе используем default.
+ * Определяет допустимое значение powerPreference для WebGLRenderer.
+ *
+ * Зачем: в Electron/Simple Browser VS Code (и в некоторых окружениях с
+ * программным рендером) getContext('webgl2', { powerPreference: 'high-performance' })
+ * может вернуть null, хотя обычный контекст создаётся. Без этой проверки
+ * Three.js падал бы с «Error creating WebGL context».
+ *
+ * Как используется: createStageScene() передаёт getPowerPreference() в опции
+ * WebGLRenderer. Первый успешный/неуспешный результат кешируется, чтобы не
+ * создавать пробный canvas на каждую сцену.
+ *
+ * Что даёт в итоге: на обычном браузере выбирается дискретный GPU, а в
+ * Electron/VS Code автоматически используется 'default' и 3D всё равно работает.
  */
 let cachedPowerPreference = null;
 function getPowerPreference() {
@@ -44,6 +128,20 @@ function getPowerPreference() {
    (в style.css этих классов нет — добавляем их здесь)
    ------------------------------------------------------------ */
 
+/**
+ * Добавляет в <head> один <style> со стилями динамически создаваемых элементов:
+ * стадий-канвасов (.pf-stage), модального окна (.pf-modal) и тоста (.pf-toast).
+ *
+ * Зачем здесь: этих элементов нет в исходном HTML — модалка, тост и стадии
+ * создаются кодом ниже, поэтому их CSS лежит рядом с логикой. Глобальные стили
+ * страницы (фон, сетка, hero-оверлеи, секции) находятся в static/css/style.css.
+ * Цветовые переменные (--line, --text, --yellow, --accent-grad и т.д.) берутся
+ * оттуда. У канвасов задаётся touch-action: manipulation — без задержки тапов.
+ *
+ * Как используется: вызывается первым шагом в bootstrap() до buildModal().
+ * Что даёт в итоге: модалка, тост и 3D-стадии получают оформление без отдельного
+ * HTTP-запроса и без дублирования разметки в шаблоне.
+ */
 function injectStyles() {
     const css = `
     .pf-stage {
@@ -243,6 +341,11 @@ function injectStyles() {
    Модалка (единая, стеклянная)
    ------------------------------------------------------------ */
 
+/**
+ * Состояние единственной переиспользуемой модалки: ссылки на её DOM-узлы и
+ * колбэк onClosed (нужен сценам, чтобы вернуть камеру и возобновить вращение
+ * карусели после закрытия). DOM-узлы заполняет buildModal().
+ */
 const modal = {
     root: null,
     kicker: null,
@@ -254,6 +357,15 @@ const modal = {
     onClosed: null,
 };
 
+/**
+ * Один раз создаёт разметку модалки в document.body и навешивает обработчики:
+ * клик по подложке или крестику закрывает окно, Escape — тоже.
+ * Разметка статична, а содержимое меняет openModal() через textContent —
+ * это безопасно для данных из JSON и переиспользует одни DOM-узлы.
+ *
+ * Как используется: вызывается в bootstrap() перед инициализацией сцен.
+ * Что даёт в итоге: единое стеклянное модальное окно для технологий и проектов.
+ */
 function buildModal() {
     const root = document.createElement('div');
     root.className = 'pf-modal';
@@ -290,6 +402,21 @@ function buildModal() {
     });
 }
 
+/**
+ * Заполняет и показывает модалку.
+ *
+ * Что делает:
+ *   - kicker/title/body/icon — заголовочная мелочь, название, описание, иконка;
+ *   - tags — превращает массив строк в чипы (.pf-chip);
+ *   - actions — ссылки (href, открываются в новой вкладке с noopener) или
+ *     некликабельные плашки (например, «Скоро на GitHub»);
+ *   - accent — CSS-переменная --pf-accent для рамки/кикера.
+ *
+ * onClosed сохраняется и вызывается один раз из closeModal() — так камера
+ * возвращается домой, а карусель снова запускается.
+ * Класс is-open добавляется в следующем кадре через requestAnimationFrame,
+ * чтобы браузер успел применить начальные стили и сработала CSS-транзиция.
+ */
 function openModal({ kicker = '', title = '', body = '', tags = [], accent = '#4b9fdd', iconUrl = null, actions = [], onClosed = null }) {
     modal.kicker.textContent = kicker;
     modal.title.textContent = title;
@@ -335,6 +462,11 @@ function openModal({ kicker = '', title = '', body = '', tags = [], accent = '#4
     requestAnimationFrame(() => modal.root.classList.add('is-open'));
 }
 
+/**
+ * Закрывает модалку: снимает is-open и один раз вызывает сохранённый onClosed
+ * (его используют сцены, чтобы вернуть камеру и скорость вращения). Повторный
+ * вызов для уже закрытой модалки ничего не делает.
+ */
 function closeModal() {
     if (!modal.root.classList.contains('is-open')) return;
     modal.root.classList.remove('is-open');
@@ -349,6 +481,15 @@ function closeModal() {
 
 let toastTimer = 0;
 
+/**
+ * Показывает короткое всплывающее уведомление внизу экрана (сейчас —
+ * результат копирования Email в «Контактах»).
+ *
+ * Как работает: лениво создаёт #pf-toast, если его ещё нет; перезапускает
+ * CSS-анимацию через принудительный reflow (void el.offsetWidth); через 2.6 с
+ * скрывает. Предыдущий таймер сбрасывается, чтобы новый текст не исчез раньше
+ * времени. Что даёт: ненавязчивую обратную связь без alert().
+ */
 function showToast(message) {
     let el = $('#pf-toast');
     if (!el) {
@@ -371,6 +512,14 @@ function showToast(message) {
    Копирование в буфер обмена (Email)
    ------------------------------------------------------------ */
 
+/**
+ * Копирует текст в буфер обмена и возвращает true/false.
+ *
+ * Сначала используется современный navigator.clipboard.writeText (работает на
+ * localhost/https). Если он недоступен (например, http на LAN), выполняется
+ * фолбэк: скрытая textarea + document.execCommand('copy'). Используется для
+ * контакта Email с copy_only: true, чтобы не открывать почтовый клиент.
+ */
 async function copyToClipboard(text) {
     try {
         await navigator.clipboard.writeText(text);
@@ -396,13 +545,29 @@ async function copyToClipboard(text) {
    Загрузка SVG и построение 3D-геометрии
    ------------------------------------------------------------ */
 
+/**
+ * Загружает SVG-файл через SVGLoader и возвращает массив его путей (path).
+ *
+ * Как используется: initHero() грузит python-logo.svg, initStack() — иконки
+ * технологий, initContacts() — иконки контактов. Результат передаётся в
+ * buildIcon3D(), где пути превращаются в выдавленную 3D-геометрию.
+ * Обёртка в Promise нужна, чтобы можно было ждать загрузку через await и
+ * параллелить несколько иконок через Promise.all.
+ */
 function loadSvgPaths(url) {
     return new Promise((resolve, reject) => {
         new SVGLoader().load(url, (svg) => resolve(svg.paths || []), undefined, reject);
     });
 }
 
-/** 2D-ограничивающий прямоугольник набора фигур (в координатах SVG). */
+/**
+ * Считает 2D-bounding box всех фигур (с учётом отверстий) в координатах SVG.
+ *
+ * Зачем: buildIcon3D() по этому размеру выбирает толщину выдавливания и фаску,
+ * а затем нормализует иконку под targetSize — разные по исходному viewBox SVG
+ * получаются одного размера. extractPoints(8) берёт точки контура с разбиением
+ * кривых; пустой результат заменяется квадратом около нуля, чтобы не делить на 0.
+ */
 function shapesBBox(shapes) {
     const bb = new THREE.Box2();
     const v = new THREE.Vector2();
@@ -419,9 +584,24 @@ function shapesBBox(shapes) {
 }
 
 /**
- * SVG-пути -> группа выдавленных 3D-значков.
- * Нормализует размер до targetSize, центрирует и переворачивает
- * по Y (оси SVG направлены вниз). Возвращает { holder, materials }.
+ * Превращает SVG-пути в группу выдавленных 3D-мешей (ExtrudeGeometry).
+ *
+ * Что делает:
+ *   - для каждого path создаёт фигуры через SVGLoader.createShapes();
+ *   - глубину выдавливания (depth) и фаску (bevel) вычисляет от максимального
+ *     размера фигуры (depthRatio / bevelRatio);
+ *   - материал берёт из materialFor(path, color), если он передан (hero делает
+ *     физический металл, секции — стандартный), иначе создаёт стандартный
+ *     металлический MeshStandardMaterial;
+ *   - центрирует всё в inner, затем holder.scale = (s, -s, s): равномерно
+ *     масштабирует до targetSize и инвертирует Y, потому что в SVG ось Y
+ *     направлена вниз, а в Three.js — вверх;
+ *   - возвращает { holder, materials } — holder добавляется в сцену, а массив
+ *     materials используется при hover для плавного изменения emissiveIntensity.
+ *
+ * Как используется: initHero() (targetSize 3.9), initStack() (1.42),
+ * initContacts() (1.3). Что даёт в итоге: объёмные металлические иконки
+ * одинакового размера из обычных локальных SVG-файлов.
  */
 function buildIcon3D(paths, opts = {}) {
     const {
@@ -495,6 +675,31 @@ function buildIcon3D(paths, opts = {}) {
    Базовая сцена-обёртка
    ------------------------------------------------------------ */
 
+/**
+ * Создаёт базовую WebGL-сцену вокруг переданного <canvas> и регистрирует её
+ * в общем реестре scenes, чтобы startLoop() сам её обновлял и рендерил.
+ *
+ * Что настраивается:
+ *   - WebGLRenderer: antialias, alpha = !opaque (hero непрозрачный, секции
+ *     прозрачные и показывают CSS-фон страницы), powerPreference из
+ *     getPowerPreference() для совместимости с Electron/VS Code;
+ *   - pixelRatio ограничен 1.5 — на HiDPI меньше нагрузки на GPU без заметной
+ *     потери чёткости;
+ *   - tone mapping ACESFilmic + sRGB вывод для единообразного цвета;
+ *   - окружение: RoomEnvironment через PMREMGenerator — даёт металлические
+ *     отражения на иконках; pmrem после генерации освобождается;
+ *   - PerspectiveCamera с fov и начальной позицией camPos.
+ *
+ * Возвращает api — «контракт» сцены:
+ *   canvas, renderer, scene, camera, lookTarget, visible (включает/выключает
+ *   IntersectionObserver), pointer/pointerInside, raycaster, pickables (список
+ *   объектов для pick()), tween (перелёт камеры), update(dt, t) (вызывает
+ *   startLoop), onResize (хук раскладки), resize(), а также служебные поля
+ *   _tick/_lastPickTick/_lastHit (кэш и троттлинг рейкаста) и _cursor.
+ *
+ * Как используется: initHero/initStack/initProjects/initContacts вызывают её
+ * внутри try/catch; при ошибке WebGL секция показывает заглушку .section-soon.
+ */
 function createStageScene(canvas, { fov, camPos, camTarget, opaque = false }) {
     const renderer = new THREE.WebGLRenderer({
         canvas,
@@ -552,7 +757,12 @@ function createStageScene(canvas, { fov, camPos, camTarget, opaque = false }) {
     return api;
 }
 
-/** Стандартный свет: заполняющий + ключевой + акценты (синий/жёлтый). */
+/**
+ * Добавляет в сцену стандартный набор света: мягкий ambient, белый ключевой
+ * directional, синий заполняющий directional и жёлтый точечный контровой
+ * (rim). Такой набор даёт объём и блики на металле и одинаково выглядит во
+ * всех четырёх сценах.
+ */
 function addLights(scene) {
     scene.add(new THREE.AmbientLight(0x8fa3c8, 0.4));
 
@@ -569,13 +779,35 @@ function addLights(scene) {
     scene.add(rim);
 }
 
-/** Полувысота и половина ширины видимой области на дистанции dist от камеры. */
+/**
+ * Возвращает половину высоты и ширины видимой области на расстоянии dist от
+ * камеры (по вертикальному fov и aspect). Используется для адаптивной
+ * раскладки: сдвиг hero-логотипа вправо от карточки и масштабирование колец/
+ * ряда контактов, чтобы они не вылезали за экран на узких окнах.
+ */
 function frustumHalf(camera, dist) {
     const halfH = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * dist;
     return { halfH, halfW: halfH * camera.aspect };
 }
 
-/** Привязка указателя к канвасу: hover + клик (без случайных drag-кликов). */
+/**
+ * Вешает обработчики указателя на канвас сцены.
+ *
+ * Что делает:
+ *   - pointermove переводит координаты клиента в NDC (-1..1) с учётом
+ *     getBoundingClientRect() и выставляет api.pointerInside = true — по этим
+ *     данным pick() делает raycast;
+ *   - pointerleave сбрасывает указатель за пределы экрана (-10, -10), помечает
+ *     pointerInside = false и вызывает onLeave (сброс hovered);
+ *   - pointerdown/pointerup различают клик и перетаскивание: если курсор ушёл
+ *     больше чем на 8 px, onClick не вызывается (случайные drag-клики не
+ *     открывают модалку).
+ *
+ * Как используется: initStack/initProjects/initContacts передают onClick,
+ * который берёт pick(api) и по userData (badge/card/contact) открывает модалку
+ * или контакт. Что даёт в итоге: единая обработка наведения и кликов во всех
+ * интерактивных сценах.
+ */
 function bindPointer(api, { onClick, onLeave }) {
     const el = api.renderer.domElement;
     let downX = 0;
@@ -608,7 +840,17 @@ function bindPointer(api, { onClick, onLeave }) {
     });
 }
 
-/** Пересечение указателя с pickables; возвращает первый объект или null. */
+/**
+ * Делает raycast из позиции указателя по api.pickables и возвращает первый
+ * пересечённый объект (или null, если указатель вне канваса).
+ *
+ * Оптимизация: результат кэшируется и пересчитывается не чаще одного раза в
+ * 3 отрисованных кадра (api._tick инкрементится в startLoop, сравнение с
+ * api._lastPickTick). Этого достаточно для hover-эффектов (~20–25 Гц при 60–75
+ * Гц экране), но втрое снижает нагрузку на CPU от рейкаста по сотням мешей.
+ * force = true отключает троттлинг (зарезервировано для точечных проверок).
+ * Если указатель вне канваса, кэш сбрасывается и сразу возвращается null.
+ */
 function pick(api, force = false) {
     if (!api.pointerInside) {
         api._lastHit = null;
@@ -624,7 +866,16 @@ function pick(api, force = false) {
     return api._lastHit;
 }
 
-/** Меняем cursor только когда состояние действительно изменилось. */
+/**
+ * Переключает CSS-курсор канваса на pointer/default, но записывает
+ * canvas.style.cursor только при реальном изменении (кэш в api._cursor).
+ *
+ * Зачем: раньше курсор писался каждый кадр, даже когда не менялся. В
+ * Firefox/Zen на Wayland частая запись style-свойства может вызывать лишнюю
+ * работу с композитингом/пересчёт стилей. Теперь запись происходит только в
+ * момент наведения/снятия наведения. Вызывается из update() каждой интерактивной
+ * сцены с флагом !!hovered.
+ */
 function setPointerCursor(api, active) {
     const cursor = active ? 'pointer' : 'default';
     if (api._cursor === cursor) return;
@@ -632,7 +883,14 @@ function setPointerCursor(api, active) {
     api.canvas.style.cursor = cursor;
 }
 
-/** Плавный перелёт камеры к цели. */
+/**
+ * Запускает плавный перелёт камеры: запоминает текущие позицию камеры и точку
+ * взгляда (lookTarget), целевые значения, длительность dur (сек) и колбэк
+ * onDone. Сам перелёт выполняет updateTween() каждый кадр. Пока api.tween
+ * активен, сцены блокируют повторный запуск (if (api.tween) return) и держат
+ * карусель остановленной. Используется при открытии карточки/значка и при
+ * возврате камеры после закрытия модалки.
+ */
 function tweenCamera(api, toPos, toTarget, dur, onDone) {
     api.tween = {
         t: 0,
@@ -645,6 +903,13 @@ function tweenCamera(api, toPos, toTarget, dur, onDone) {
     };
 }
 
+/**
+ * Продвигает активный перелёт камеры на dt секунд: прогресс tw.t (0..1),
+ * eased = easeInOutCubic(tw.t), интерполяция позиции и lookTarget, lookAt.
+ * Если tween не задан — просто направляет камеру на lookTarget (нужно после
+ * resize/обычного состояния). По завершении обнуляет api.tween и вызывает
+ * onDone один раз (в сценах — открытие модалки или возврат скорости вращения).
+ */
 function updateTween(api, dt) {
     const tw = api.tween;
     if (!tw) {
@@ -662,7 +927,15 @@ function updateTween(api, dt) {
     }
 }
 
-/** Стадия-канвас внутри секции (вместо .section-soon). */
+/**
+ * Создаёт внутри секции (.pf-stage) <canvas> и прячет заглушку .section-soon.
+ * Именно этот canvas передаётся в createStageScene(). Размер задаётся CSS
+ * (.pf-stage — адаптивная высота, canvas растянут на 100%), а пиксельный
+ * размер и aspect обновляет api.resize().
+ *
+ * Как используется: initStack/initProjects/initContacts в начале инициализации.
+ * Что даёт: 3D-сцену на месте текстовой заглушки секции.
+ */
 function makeStage(section) {
     const soon = section.querySelector('.section-soon');
     if (soon) soon.style.display = 'none';
@@ -675,6 +948,12 @@ function makeStage(section) {
     return canvas;
 }
 
+/**
+ * Возвращает заглушку .section-soon, если 3D-сцену создать не удалось
+ * (WebGL недоступен или renderer не создался). Вызывается в catch-блоках
+ * initStack/initProjects/initContacts, чтобы пользователь увидел сообщение
+ * вместо пустого места.
+ */
 function showSoon(section) {
     const soon = section.querySelector('.section-soon');
     if (soon) soon.style.display = '';
@@ -684,6 +963,13 @@ function showSoon(section) {
    Observation: рендерим только видимые сцены
    ------------------------------------------------------------ */
 
+/**
+ * Следит за видимостью канвасов сцен: как только canvas попадает в зону
+ * видимости (порог 2%), соответствующая сцена получает visible = true и
+ * начинает обновляться/рендериться в startLoop(); при уходе с экрана — false.
+ * Что даёт: при прокрутке страницы работают только видимые сцены, остальные
+ * не тратят GPU/CPU и не греют ноутбук.
+ */
 const visibilityObserver = new IntersectionObserver(
     (entries) => {
         for (const entry of entries) {
@@ -694,6 +980,11 @@ const visibilityObserver = new IntersectionObserver(
     { threshold: 0.02 },
 );
 
+/**
+ * Подключает сцену к IntersectionObserver и сразу вызывает resize(), чтобы
+ * выставить корректные размеры буфера и раскладку до первого кадра.
+ * Вызывается после createStageScene() в каждой init*-функции.
+ */
 function registerScene(api) {
     visibilityObserver.observe(api.canvas);
     api.resize();
@@ -703,6 +994,25 @@ function registerScene(api) {
    HERO: объёмный логотип Python
    ------------------------------------------------------------ */
 
+/**
+ * Инициализация hero-сцены: объёмный металлический логотип Python.
+ *
+ * Что делает:
+ *   - создаёт непрозрачную сцену (opaque: true) с камерой на z = 10; фон
+ *     рисуется CSS-оверлеями (.hero::before/::after), а не WebGL;
+ *   - грузит ./static/icons/python-logo.svg (URL из data-logo-url на #scene) и
+ *     строит из него физический металлический 3D-логотип (MeshPhysicalMaterial
+ *     с clearcoat/metalness);
+ *   - раскладывает: на десктопе сдвигает вправо от карточки разработчика
+ *     (halfW * 0.24), на мобильных (<= 900px) центрирует и уменьшает (0.74);
+ *   - update(dt, t) медленно вращает логотип вокруг Y (t * 0.35) и плавно
+ *     «парит» по синусу от базовой высоты homeY без накопления дрейфа;
+ *   - делает первый рендер и прячет #hero-loader; при ошибке WebGL/загрузки
+ *     SVG показывает #webgl-fallback.
+ *
+ * Как используется: вызывается в bootstrap() в Promise.allSettled. Что даёт:
+ * главный визуальный акцент страницы, который не ломает её, если WebGL нет.
+ */
 async function initHero() {
     const canvas = $('#scene');
     const loaderEl = $('#hero-loader');
@@ -801,6 +1111,31 @@ async function initHero() {
    Стек: 3D-карусель значков
    ------------------------------------------------------------ */
 
+/**
+ * Инициализация 3D-карусели «Стек технологий».
+ *
+ * Что делает:
+ *   - создаёт прозрачную сцену (фон страницы виден сквозь канвас) и
+ *     декоративное кольцо-орбиту (TorusGeometry);
+ *   - радиус R = max(3.15, items * 2.35 / 2π) — при большом числе технологий
+ *     кольцо расширяется, чтобы значки не налезали друг на друга;
+ *   - параллельно грузит SVG всех иконок (loadSvgPaths), для каждой строит
+ *     группу badge: тёмный диск, цветное кольцо-обводку (цвет из item.color),
+ *     выдавленный SVG (buildIcon3D) и невидимый бокс-прокси 2.2×2.2×0.5 с
+ *     userData.badge для hover-рейкаста (в api.pickables кладётся только прокси);
+ *   - api.onResize масштабирует кольцо под ширину экрана (carousel.scale);
+ *   - focusBadge(rec): останавливает вращение, вычисляет направление наружу от
+ *     центра, плавно подводит камеру (tweenCamera) и открывает модалку с
+ *     названием/категорией/описанием; после закрытия модалки возвращает
+ *     камеру домой и возобновляет вращение;
+ *   - update(dt, t): pick() (с троттлингом), hover останавливает кольцо
+ *     (targetSpeed = 0), скорость плавно меняется через damp; активный значок
+ *     увеличивается до 1.16 и ярче светится (emissiveIntensity материалов и
+ *     кольца), курсор переключается через setPointerCursor, затем updateTween.
+ *
+ * Как используется: bootstrap() передаёт data.stack. Клик по значку открывает
+ * его модалку, наведение — подсвечивает и притормаживает карусель.
+ */
 async function initStack(items) {
     const section = $('#stack');
     const canvas = makeStage(section);
@@ -993,7 +1328,11 @@ async function initStack(items) {
    Проекты: карусель карточек-заглушек GitHub
    ------------------------------------------------------------ */
 
-/** Скроботка roundRect с фолбэком. */
+/**
+ * Рисует путь скруглённого прямоугольника в 2D-контексте канваса (через arcTo
+ * и closePath) — используется при отрисовке текстуры карточки проекта.
+ * Работает во всех браузерах, независимо от наличия ctx.roundRect.
+ */
 function roundRectPath(ctx, x, y, w, h, r) {
     ctx.beginPath();
     ctx.moveTo(x + r, y);
@@ -1004,7 +1343,14 @@ function roundRectPath(ctx, x, y, w, h, r) {
     ctx.closePath();
 }
 
-/** Перенос строк с обрезкой и многоточием. */
+/**
+ * Разбивает текст на строки по словам, чтобы каждая строка влезала в maxW
+ * (измеряется ctx.measureText). Если строк больше maxLines, последняя строка
+ * обрезается посимвольно и получает «…».
+ *
+ * Как используется: makeCardTexture() переносит название проекта и список
+ * тегов на 3D-карточку, чтобы длинные строки не вылезали за границы.
+ */
 function wrapText(ctx, text, maxW, maxLines) {
     const words = String(text || '').split(/\s+/).filter(Boolean);
     const lines = [];
@@ -1030,7 +1376,22 @@ function wrapText(ctx, text, maxW, maxLines) {
     return lines;
 }
 
-/** Рисует карточку проекта на canvas -> CanvasTexture. */
+/**
+ * Рисует лицевую сторону карточки проекта на offscreen-canvas (512×345 при
+ * DPR = 3, то есть 1536×1035 пикселей) и возвращает THREE.CanvasTexture.
+ *
+ * Что на карточке: градиентный фон, скруглённая градиентная рамка, иконка
+ * GitHub (Path2D из githubPath), номер проекта (01, 02, …), название и теги
+ * с переносом и обрезкой, нижняя плашка «Открыть на GitHub» или «Скоро на
+ * GitHub» в зависимости от project.github_url.
+ *
+ * Текстура настраивается под 3D: sRGB colorSpace, без мипмапов,
+ * LinearFilter, anisotropy 16 — так текст остаётся чётким под углом и не
+ * тратит память на генерацию мипмапов.
+ *
+ * Как используется: initProjects() для каждой карточки кладёт текстуру в
+ * frontMat (грань +z у BoxGeometry). Что даёт: читаемые карточки без DOM-оверлеев.
+ */
 function makeCardTexture(project, index, githubPath) {
     const W = 512;
     const H = 345;
@@ -1120,12 +1481,40 @@ function makeCardTexture(project, index, githubPath) {
     return tex;
 }
 
-/** Извлекает атрибут d первого path из SVG-текста (для Path2D). */
+/**
+ * Достаёт строку атрибута d у первого <path> из текста SVG (регулярка
+ * ожидает двойные кавычки). Используется, чтобы нарисовать иконку GitHub на
+ * 2D-канвасе карточки проекта через Path2D без загрузки полноценного
+ * SVGLoader. Возвращает null, если path не найден.
+ */
 function extractSvgPathD(svgText) {
     const m = svgText.match(/<path[^>]*\sd="([^"]+)"/);
     return m ? m[1] : null;
 }
 
+/**
+ * Инициализация 3D-карусели «Проекты»: карточки на кольце.
+ *
+ * Что делает:
+ *   - создаёт прозрачную сцену, декоративное кольцо (R = 3.55) и карточки
+ *     размером 2.3×1.55 (BoxGeometry 0.09 толщиной);
+ *   - заранее получает SVG-путь иконки GitHub (extractSvgPathD + Path2D) для
+ *     отрисовки на текстурах карточек;
+ *   - для каждого проекта делает frontMat с CanvasTexture (makeCardTexture) и
+ *     ставит его на грань +z (индекс 4 в массиве материалов BoxGeometry), а
+ *     остальные грани красит общим sideMat; mesh ставится на окружность и
+ *     поворачивается лицом наружу. userData.card = rec, сам mesh кладётся в
+ *     api.pickables (коробка уже простая, прокси не нужен);
+ *   - api.onResize масштабирует кольцо под ширину экрана;
+ *   - focusCard(rec) останавливает вращение, подводит камеру к карточке и
+ *     открывает модалку (теги из stack_tags, кнопка GitHub или плашка-
+ *     заглушка), после закрытия возвращает камеру и скорость;
+ *   - update(dt, t): hover через pick(), damp скорости, вращение кольца,
+ *     лёгкое парение карточек по синусу с индивидуальной фазой, увеличение
+ *     активной карточки до 1.12 и яркости emissive, курсор, updateTween.
+ *
+ * Как используется: bootstrap() передаёт data.projects.
+ */
 async function initProjects(projects) {
     const section = $('#projects');
     const canvas = makeStage(section);
@@ -1279,6 +1668,16 @@ async function initProjects(projects) {
    Контакты: 3D-иконки в футере
    ------------------------------------------------------------ */
 
+/**
+ * Рисует текстовую подпись (тип контакта: Telegram, GitHub, Email…) на
+ * offscreen-canvas 512×144 (контекст отмасштабирован ×2), оборачивает в
+ * CanvasTexture и возвращает THREE.Sprite с прозрачным материалом и
+ * depthWrite: false. Sprite всегда повёрнут к камере, поэтому подпись
+ * читается независимо от вращения 3D-иконки над ней.
+ * Размер спрайта в мировых единицах — 1.8×0.5.
+ *
+ * Как используется: initContacts() ставит подпись под каждой иконкой на y = -1.15.
+ */
 function makeLabelSprite(text) {
     const cv = document.createElement('canvas');
     cv.width = 512;
@@ -1299,6 +1698,28 @@ function makeLabelSprite(text) {
     return sprite;
 }
 
+/**
+ * Инициализация сцены «Контакты»: ряд вращающихся 3D-иконок с подписями.
+ *
+ * Что делает:
+ *   - создаёт прозрачную сцену и группу root;
+ *   - параллельно грузит SVG всех контактов (название файла из contact.icon_name)
+ *     и строит выдавленные металлические иконки (buildIcon3D);
+ *   - расставляет pivot'ы в ряд с шагом 2.35 по центру (x вычисляется от
+ *     середины), под каждой иконкой ставит спрайт-подпись makeLabelSprite;
+ *   - для hover добавляет невидимый бокс-прокси 1.5×1.5×0.45 с
+ *     userData.contact и кладёт его в api.pickables (вместо рейкаста по
+ *     геометрии иконок);
+ *   - масштабирует весь ряд под ширину экрана в api.onResize;
+ *   - клик (bindPointer onClick): если contact.copy_only — копирует label в
+ *     буфер (copyToClipboard) и показывает тост; иначе открывает contact.url в
+ *     новой вкладке с noopener;
+ *   - update(dt, t): pick(), вращение каждой иконки вокруг своей оси
+ *     (t * 0.7 + phase) с парением по синусу, увеличение активной до 1.18 и
+ *     усиление emissive, переключение курсора.
+ *
+ * Как используется: bootstrap() передаёт data.contacts.
+ */
 async function initContacts(contacts) {
     const section = $('#contacts');
     const canvas = makeStage(section);
@@ -1421,6 +1842,26 @@ async function initContacts(contacts) {
    Главный цикл рендера
    ------------------------------------------------------------ */
 
+/**
+ * Запускает единственный общий цикл анимации requestAnimationFrame.
+ *
+ * Как работает:
+ *   - dt = clamp((now - last) / 1000, 0.001, 0.05) — реальное время между
+ *     кадрами; ограничение сверху 0.05 с не даёт после сворачивания вкладки
+ *     «прыгнуть» анимации далеко вперёд (нет спирали смерти при просадках);
+ *   - document.hidden — если вкладка неактивна, кадр пропускается (рендер не
+ *     идёт, но rAF продолжает тикать);
+ *   - tick — глобальный счётчик отрисованных кадров, который сцены используют
+ *     для троттлинга pick() (раз в 3 кадра);
+ *   - t = now / 1000 — абсолютное время в секундах, единое для всех сцен: от
+ *     него считаются вращения и синусоидальное парение, поэтому анимации не
+ *     накапливают ошибку и синхронны между сценами;
+ *   - для каждой видимой сцены (visible от IntersectionObserver): записывает
+ *     _tick, вызывает scene.update(dt, t) и scene.renderer.render(...).
+ *
+ * Что даёт в итоге: предсказуемую скорость анимаций при любой частоте кадров
+ * (60/75/144 Гц), отсутствие рывков после пауз и рендер только нужных сцен.
+ */
 function startLoop() {
     let last = performance.now();
     let tick = 0;
@@ -1445,6 +1886,25 @@ function startLoop() {
    Запуск
    ------------------------------------------------------------ */
 
+/**
+ * Точка входа приложения.
+ *
+ * Последовательность:
+ *   1. injectStyles() и buildModal() — готовим UI-элементы.
+ *   2. Загружаем данные: сначала GET /api/portfolio (Flask/SQLite), при ошибке
+ *      или не-ok ответе — ./static/data/portfolio.json (статическая сборка docs/).
+ *      Если не удалось получить ничего, прячем #hero-loader и выходим.
+ *   3. Запускаем все четыре сцены через Promise.allSettled: падение одной
+ *      (например, нет WebGL) не ломает остальные; каждая сама показывает
+ *      заглушку .section-soon при необходимости.
+ *   4. Вешаем window.resize -> scene.resize() для всех сцен (пересчёт размера
+ *      канваса, aspect и адаптивной раскладки).
+ *   5. Запускаем общий цикл startLoop().
+ *
+ * Как вызывается: в конце файла — по DOMContentLoaded, если документ ещё
+ * загружается, иначе сразу. bootstrap() асинхронный, но его промис нигде не
+ * обрабатывается: все ошибки локализованы внутри init*-функций и загрузки данных.
+ */
 async function bootstrap() {
     injectStyles();
     buildModal();

@@ -48,7 +48,6 @@ body {
 .bg-glow {
     position: fixed;
     border-radius: 50%;
-    filter: blur(120px);
     pointer-events: none;
     z-index: 0;
 }
@@ -95,9 +94,7 @@ body {
     align-items: center;
     justify-content: space-between;
     padding: 0 clamp(16px, 4vw, 48px);
-    background: rgba(7, 11, 20, 0.65);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
+    background: rgba(7, 11, 20, 0.9);
     border-bottom: 1px solid var(--line);
 }
 
@@ -187,6 +184,32 @@ body {
     display: block;
     z-index: 1;
     outline: none;
+}
+
+/* Сетка и мягкие блики поверх непрозрачного WebGL-канваса hero */
+.hero::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    pointer-events: none;
+    background-image:
+        linear-gradient(rgba(96, 140, 220, 0.05) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(96, 140, 220, 0.05) 1px, transparent 1px);
+    background-size: 56px 56px;
+    -webkit-mask-image: radial-gradient(ellipse 90% 70% at 50% 30%, #000 30%, transparent 100%);
+    mask-image: radial-gradient(ellipse 90% 70% at 50% 30%, #000 30%, transparent 100%);
+}
+
+.hero::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    background:
+        radial-gradient(circle at 85% 9%, rgba(55, 118, 171, 0.28) 0%, rgba(55, 118, 171, 0.1) 22vw, transparent 38vw),
+        radial-gradient(circle at 6% 96%, rgba(255, 212, 59, 0.1) 0%, rgba(255, 212, 59, 0.04) 16vw, transparent 28vw);
 }
 
 .hero-content {
@@ -512,9 +535,8 @@ body {
         text-align: center;
         padding: 22px;
         border-radius: 18px;
-        background: var(--panel);
+        background: rgba(13, 20, 36, 0.88);
         border: 1px solid var(--line);
-        backdrop-filter: blur(10px);
     }
 
     .dev-tagline {

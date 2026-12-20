@@ -14,6 +14,31 @@ const damp = (current, target, lambda, dt) => current + (target - current) * (1 
 /** Все зарегистрированные сцены (рендерятся только видимые). */
 const scenes = [];
 
+/** Невидимый материал для простых прокси-мешей, по которым считается hover. */
+const PICK_MATERIAL = new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
+
+/**
+ * В Electron/Simple Browser VS Code контекст с powerPreference: 'high-performance'
+ * может не создаваться. Один раз проверяем, поддерживается ли он, иначе используем default.
+ */
+let cachedPowerPreference = null;
+function getPowerPreference() {
+    if (cachedPowerPreference) return cachedPowerPreference;
+    cachedPowerPreference = 'default';
+    try {
+        const probe = document.createElement('canvas');
+        const gl = probe.getContext('webgl2', { powerPreference: 'high-performance' });
+        if (gl) {
+            cachedPowerPreference = 'high-performance';
+            const lose = gl.getExtension('WEBGL_lose_context');
+            if (lose) lose.loseContext();
+        }
+    } catch {
+        // оставляем default
+    }
+    return cachedPowerPreference;
+}
+
 /* ------------------------------------------------------------
    Инъекция стилей: стадии-канвасы, модалка, тост
    (в style.css этих классов нет — добавляем их здесь)
@@ -35,7 +60,6 @@ function injectStyles() {
         display: block;
         touch-action: manipulation;
     }
-
     /* ----- Стеклянная модалка ----- */
     .pf-modal {
         position: fixed;
@@ -56,9 +80,7 @@ function injectStyles() {
     .pf-modal-backdrop {
         position: absolute;
         inset: 0;
-        background: rgba(4, 7, 14, 0.62);
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
+        background: rgba(4, 7, 14, 0.78);
     }
     .pf-modal-panel {
         position: relative;
@@ -198,13 +220,11 @@ function injectStyles() {
         transform: translate(-50%, 16px);
         padding: 12px 22px;
         border-radius: 12px;
-        background: rgba(13, 20, 36, 0.92);
+        background: rgba(13, 20, 36, 0.96);
         border: 1px solid var(--line-strong);
         color: var(--text);
         font-size: 0.92rem;
         box-shadow: 0 12px 34px rgba(0, 0, 0, 0.5);
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
         opacity: 0;
         pointer-events: none;
         transition: opacity 0.3s ease, transform 0.3s ease;
@@ -475,15 +495,17 @@ function buildIcon3D(paths, opts = {}) {
    Базовая сцена-обёртка
    ------------------------------------------------------------ */
 
-function createStageScene(canvas, { fov, camPos, camTarget }) {
+function createStageScene(canvas, { fov, camPos, camTarget, opaque = false }) {
     const renderer = new THREE.WebGLRenderer({
         canvas,
         antialias: true,
-        alpha: true,
-        powerPreference: 'high-performance',
+        alpha: !opaque,
+        powerPreference: getPowerPreference(),
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
-    renderer.setClearColor(0x000000, 0);
+    // hero — на весь экран, непрозрачный (фон рисуем CSS-оверлеем);
+    // секции — прозрачные, чтобы сквозь канвас был виден фон страницы
+    renderer.setClearColor(opaque ? 0x070b14 : 0x000000, opaque ? 1 : 0);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
     if ('outputColorSpace' in renderer) renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -602,6 +624,14 @@ function pick(api, force = false) {
     return api._lastHit;
 }
 
+/** Меняем cursor только когда состояние действительно изменилось. */
+function setPointerCursor(api, active) {
+    const cursor = active ? 'pointer' : 'default';
+    if (api._cursor === cursor) return;
+    api._cursor = cursor;
+    api.canvas.style.cursor = cursor;
+}
+
 /** Плавный перелёт камеры к цели. */
 function tweenCamera(api, toPos, toTarget, dur, onDone) {
     api.tween = {
@@ -689,6 +719,7 @@ async function initHero() {
             fov: 40,
             camPos: new THREE.Vector3(0, 0, 10),
             camTarget: new THREE.Vector3(0, 0, 0),
+            opaque: true,
         });
     } catch (err) {
         console.error('WebGL недоступен:', err);
@@ -872,14 +903,11 @@ async function initStack(items) {
         badge.add(holder);
 
         const rec = { item, group: badge, materials, rimMaterial: rim.material };
-        const meshes = [];
-        badge.traverse((obj) => {
-            if (obj.isMesh) {
-                obj.userData.badge = rec;
-                meshes.push(obj);
-            }
-        });
-        api.pickables.push(...meshes);
+        // простой невидимый бокс для hover-рейкаста (вместо тысяч треугольников ExtrudeGeometry)
+        const proxy = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.2, 0.5), PICK_MATERIAL);
+        proxy.userData.badge = rec;
+        badge.add(proxy);
+        api.pickables.push(proxy);
 
         carousel.add(badge);
         entries.push(rec);
@@ -955,7 +983,7 @@ async function initStack(items) {
             for (const m of rec.materials) m.emissiveIntensity = damp(m.emissiveIntensity, ei, 9, dt);
             rec.rimMaterial.emissiveIntensity = damp(rec.rimMaterial.emissiveIntensity, active ? 1.4 : 0.55, 9, dt);
         }
-        api.canvas.style.cursor = hovered ? 'pointer' : 'default';
+        setPointerCursor(api, !!hovered);
 
         updateTween(api, dt);
     };
@@ -1241,7 +1269,7 @@ async function initProjects(projects) {
             rec.mesh.scale.setScalar(s);
             rec.frontMat.emissiveIntensity = damp(rec.frontMat.emissiveIntensity, active ? 0.75 : 0.25, 9, dt);
         }
-        api.canvas.style.cursor = hovered ? 'pointer' : 'default';
+        setPointerCursor(api, !!hovered);
 
         updateTween(api, dt);
     };
@@ -1334,12 +1362,11 @@ async function initContacts(contacts) {
         root.add(label);
 
         const rec = { contact, pivot, materials, phase: i * 1.35, factor: i - (loaded.length - 1) / 2 };
-        pivot.traverse((obj) => {
-            if (obj.isMesh) {
-                obj.userData.contact = rec;
-                api.pickables.push(obj);
-            }
-        });
+        // простой невидимый бокс для hover-рейкаста
+        const proxy = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.5, 0.45), PICK_MATERIAL);
+        proxy.userData.contact = rec;
+        pivot.add(proxy);
+        api.pickables.push(proxy);
         entries.push(rec);
     });
 
@@ -1386,7 +1413,7 @@ async function initContacts(contacts) {
             const ei = active ? 0.85 : 0.1;
             for (const m of rec.materials) m.emissiveIntensity = damp(m.emissiveIntensity, ei, 9, dt);
         }
-        api.canvas.style.cursor = hovered ? 'pointer' : 'default';
+        setPointerCursor(api, !!hovered);
     };
 }
 
@@ -1396,20 +1423,18 @@ async function initContacts(contacts) {
 
 function startLoop() {
     let last = performance.now();
-    let smoothDt = 1 / 60;
     let tick = 0;
     const frame = (now) => {
         requestAnimationFrame(frame);
-        const rawDt = Math.max(0.001, Math.min(0.05, (now - last) / 1000));
+        const dt = Math.max(0.001, Math.min(0.05, (now - last) / 1000));
         last = now;
         if (document.hidden) return;
-        smoothDt += (rawDt - smoothDt) * 0.15;
         tick++;
         const t = now / 1000;
         for (const scene of scenes) {
             if (!scene.visible) continue;
             scene._tick = tick;
-            if (scene.update) scene.update(smoothDt, t);
+            if (scene.update) scene.update(dt, t);
             scene.renderer.render(scene.scene, scene.camera);
         }
     };
